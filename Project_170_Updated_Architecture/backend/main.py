@@ -14,11 +14,14 @@ Provides unified REST APIs and real-time WebSockets for:
 """
 from __future__ import annotations
 import json
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from database.db import (
@@ -64,10 +67,24 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Enable CORS for React frontend
-allow_origins=[
-    "https://shen-backend-chlr.onrender.com"
+# CORS configuration for development and production
+allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "")
+cors_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
 ]
+if allowed_origins_env:
+    cors_origins.extend([o.strip() for o in allowed_origins_env.split(",") if o.strip()])
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins or ["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 enforcement_mgr = EnforcementManager(simulate_kubectl=True)
 
 
@@ -392,4 +409,35 @@ def get_attack_graph_incident_path(incident_id: int) -> dict[str, Any]:
     if "error" in path:
         raise HTTPException(status_code=404, detail=path["error"])
     return path
+
+
+# --- Serve Built Frontend SPA (Single-Platform Vercel & Production Integration) ---
+_STATIC_DIR_CANDIDATES = [
+    Path(__file__).resolve().parent.parent / "dist",
+    Path(__file__).resolve().parent.parent / "frontend" / "react-dashboard" / "dist",
+]
+FRONTEND_DIST: Optional[Path] = None
+for _cand in _STATIC_DIR_CANDIDATES:
+    if (_cand / "index.html").exists():
+        FRONTEND_DIST = _cand
+        break
+
+if FRONTEND_DIST is not None:
+    # Mount assets subfolder if present
+    _assets_dir = FRONTEND_DIST / "assets"
+    if _assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa_frontend(full_path: str):
+        # Do not intercept API or docs routes
+        if full_path.startswith("api/") or full_path in ("docs", "openapi.json", "redoc", "health"):
+            raise HTTPException(status_code=404, detail="API route not found")
+        # Check if requesting a direct static file (favicon, icons, etc.)
+        target_file = FRONTEND_DIST / full_path
+        if full_path and target_file.is_file():
+            return FileResponse(str(target_file))
+        # Fallback to index.html for client-side routing
+        return FileResponse(str(FRONTEND_DIST / "index.html"))
+
 

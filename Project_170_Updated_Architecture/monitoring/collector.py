@@ -150,9 +150,9 @@ def process_event_pipeline(raw_payload: dict[str, Any]) -> dict[str, Any]:
     event = normalize_falco_payload(raw_payload)
     tenant_id = event["tenant_id"]
 
-    # 1. Save raw event to tenant's isolated data directory
-    dest = DATA_ROOT / event["folder_name"] / "raw_events.jsonl"
+    # 1. Save raw event to tenant's isolated data directory (optional local backup; safe on read-only serverless)
     try:
+        dest = DATA_ROOT / event["folder_name"] / "raw_events.jsonl"
         dest.parent.mkdir(parents=True, exist_ok=True)
         with open(dest, "a", encoding="utf-8") as f:
             f.write(json.dumps(event) + "\n")

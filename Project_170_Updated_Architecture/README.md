@@ -210,3 +210,51 @@ python -m pytest -q
 | `POST` | `/api/security/actions/{id}/reject` | Administrator rejection of quarantine policy |
 | `POST` | `/api/chat` | Context-aware AI chatbot assistant grounded in live telemetry |
 | `WS` | `/ws/simulation` | Real-time WebSocket event stream |
+
+
+---
+
+## 8. Single-Platform Vercel Deployment Guide
+
+SHEN is packaged as a **single-platform Vercel project**, serving both the compiled React frontend and the FastAPI backend under the **exact same Vercel domain** (`https://your-shen-app.vercel.app`).
+
+### Architecture Overview
+
+```text
+React + Vite Frontend (dist/)
+         │
+         │ Same-origin HTTP requests (/api/*, /health, /docs)
+         ▼
+Vercel Serverless Function (api/index.py -> backend/main.py:app)
+         │
+         │ SQLAlchemy Engine with Serverless Connection Pooling
+         ▼
+Persistent Managed PostgreSQL (Neon / Supabase / Vercel Postgres)
+```
+
+### 1. Prerequisites
+- A GitHub repository containing this project folder.
+- A free managed PostgreSQL database from [Neon](https://neon.tech), [Supabase](https://supabase.com), or [Vercel Postgres Marketplace](https://vercel.com/docs/storage/vercel-postgres).
+
+### 2. Environment Variables in Vercel
+In your Vercel Project Settings -> **Environment Variables**, configure:
+
+| Variable | Example Value | Description |
+|---|---|---|
+| `DATABASE_URL` | `postgresql://user:pass@ep-cool.us-east-1.aws.neon.tech/neondb?sslmode=require` | Persistent PostgreSQL connection URI |
+| `ALLOWED_ORIGINS` | `https://your-shen-app.vercel.app` | Optional CORS allowlist for your domain |
+
+### 3. Vercel Project Configuration
+When importing your repository in Vercel:
+- **Framework Preset:** `Other` (or auto-detected Vite)
+- **Root Directory:** `./` (or `Project_170_Updated_Architecture` if in subfolder)
+- **Build Command:** `python build.py`
+- **Output Directory:** `dist`
+- **Install Command:** Leave default (or `pip install -r requirements.txt`)
+
+### 4. Database Initialization & Migration
+- Upon first request, SHEN's backend automatically runs `init_db()` to create all 13 PostgreSQL tables idempotently and seeds the baseline AWS, Azure, GCP tenants and MITRE ATT&CK catalogue.
+- To migrate your local development records from SQLite into your cloud PostgreSQL database, run:
+  ```bash
+  python -m database.migrate_to_postgres "postgresql://user:pass@host/dbname?sslmode=require"
+  ```

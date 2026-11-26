@@ -203,10 +203,9 @@ class ThreatNeuralNet:
             "tp": tp, "fp": fp, "fn": fn, "tn": tn,
         }
 
-    def save_checkpoint(self, path: Path | str) -> None:
-        """Save model weights and metadata to JSON."""
+    def save_checkpoint(self, path: Path | str, model_id: str = "global_model") -> None:
+        """Save model weights and metadata to JSON (and persistent DB if available)."""
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "input_dim": self.input_dim,
             "hidden1": self.hidden1,
@@ -214,14 +213,48 @@ class ThreatNeuralNet:
             "num_classes": self.num_classes,
             "weights": {k: v.tolist() for k, v in self.get_weights().items()},
         }
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        # Try persisting to database first for serverless durability
+        try:
+            from database.db import save_model_checkpoint
+            save_model_checkpoint(model_id, data)
+        except Exception:
+            pass
+
+        # Also write to filesystem if writable, otherwise fallback to /tmp
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except (OSError, PermissionError):
+            try:
+                import tempfile
+                tmp_target = Path(tempfile.gettempdir()) / target.name
+                with open(tmp_target, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+            except Exception:
+                pass
 
     @classmethod
-    def load_checkpoint(cls, path: Path | str) -> ThreatNeuralNet:
-        """Load model from saved JSON checkpoint."""
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+    def load_checkpoint(cls, path: Path | str, model_id: str = "global_model") -> ThreatNeuralNet:
+        """Load model from saved JSON checkpoint or database."""
+        data = None
+        # Try loading from database first (for serverless persistence)
+        try:
+            from database.db import get_model_checkpoint
+            data = get_model_checkpoint(model_id)
+        except Exception:
+            data = None
+
+        if not data:
+            p = Path(path)
+            if not p.exists():
+                import tempfile
+                tmp_p = Path(tempfile.gettempdir()) / p.name
+                if tmp_p.exists():
+                    p = tmp_p
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
         net = cls(
             input_dim=data["input_dim"],
             hidden1=data["hidden1"],

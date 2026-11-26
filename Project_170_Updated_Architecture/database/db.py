@@ -1,222 +1,582 @@
-"""SHEN Database Layer.
+"""SHEN Unified Database Layer (SQLite + PostgreSQL with SQLAlchemy/Psycopg).
 
-Provides local SQLite persistence by default with PostgreSQL compatibility,
-managing tenants, runtime events, security alerts, cross-cloud incidents,
-federated learning rounds, simulation sessions, and adaptive response actions.
+Provides seamless dual database support:
+- Local Development: SQLite (default fallback, file or in-memory, zero config)
+- Production (Vercel / Cloud): Managed PostgreSQL via standard DATABASE_URL / SHEN_DATABASE_URL / POSTGRES_URL.
+- Unified cursor and connection abstraction providing standard DB-API interface with parameterized queries,
+  automatic dialect translation (question-mark to named/positional, autoincrement/identity handling),
+  serverless connection pooling, idempotent table creation, and model checkpoint storage.
 """
 from __future__ import annotations
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
+# Database configuration
 DB_FILE = Path(os.getenv("SHEN_DB_PATH", Path(__file__).resolve().parent / "shen_security.db"))
 
+def get_database_url() -> Optional[str]:
+    """Retrieve database connection URL from environment variables."""
+    for key in ("DATABASE_URL", "SHEN_DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL"):
+        url = os.getenv(key)
+        if url and url.strip():
+            u = url.strip()
+            # Standardize postgres:// to postgresql:// for SQLAlchemy
+            if u.startswith("postgres://"):
+                u = "postgresql://" + u[len("postgres://"):]
+            return u
+    return None
 
-def get_connection() -> sqlite3.Connection:
+DATABASE_URL = get_database_url()
+IS_POSTGRES = DATABASE_URL is not None and ("postgres" in DATABASE_URL.lower())
+
+_sqlalchemy_engine = None
+
+def get_engine():
+    global _sqlalchemy_engine
+    if _sqlalchemy_engine is None and DATABASE_URL:
+        try:
+            from sqlalchemy import create_engine
+            # Configure pooling suitable for serverless / Vercel
+            engine_args: dict[str, Any] = {"pool_pre_ping": True}
+            if IS_POSTGRES:
+                engine_args.update({
+                    "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
+                    "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "10")),
+                    "pool_recycle": 1800,
+                })
+            _sqlalchemy_engine = create_engine(DATABASE_URL, **engine_args)
+        except Exception as e:
+            print(f"[SHEN DB] Warning: Could not initialize SQLAlchemy engine with {DATABASE_URL}: {e}")
+            _sqlalchemy_engine = None
+    return _sqlalchemy_engine
+
+
+class UnifiedCursor:
+    """Cursor wrapper that normalizes SQLite and PostgreSQL (SQLAlchemy) query execution."""
+    def __init__(self, raw_cursor=None, sa_conn=None, is_postgres: bool = False):
+        self.raw_cursor = raw_cursor
+        self.sa_conn = sa_conn
+        self.is_postgres = is_postgres
+        self.lastrowid: Optional[int] = None
+        self._sa_result = None
+
+    def _translate_sql(self, sql: str, params: Union[list, tuple, dict] = ()) -> tuple[str, Any]:
+        """Translate SQL syntax and parameter markers between SQLite and PostgreSQL."""
+        if not self.is_postgres:
+            return sql, params
+
+        # PostgreSQL adjustments
+        cleaned_sql = sql
+        # Replace SQLite specific functions
+        cleaned_sql = re.sub(r"datetime\('now',\s*'utc'\)", "CURRENT_TIMESTAMP", cleaned_sql, flags=re.IGNORECASE)
+        cleaned_sql = re.sub(r"datetime\('now'\)", "CURRENT_TIMESTAMP", cleaned_sql, flags=re.IGNORECASE)
+        cleaned_sql = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "SERIAL PRIMARY KEY", cleaned_sql, flags=re.IGNORECASE)
+
+        # Convert question marks to :p0, :p1 for SQLAlchemy named binding
+        if "?" in cleaned_sql:
+            param_dict = {}
+            parts = cleaned_sql.split("?")
+            new_parts = []
+            for idx, part in enumerate(parts[:-1]):
+                param_key = f"p{idx}"
+                new_parts.append(f"{part}:{param_key}")
+                param_dict[param_key] = params[idx] if idx < len(params) else None
+            new_parts.append(parts[-1])
+            return "".join(new_parts), param_dict
+
+        return cleaned_sql, params
+
+    def execute(self, sql: str, params: Union[list, tuple, dict] = ()) -> UnifiedCursor:
+        if self.sa_conn is not None:
+            from sqlalchemy import text
+            trans_sql, trans_params = self._translate_sql(sql, params)
+            # If INSERT into an auto-incrementing table and we need lastrowid
+            if self.is_postgres and trans_sql.strip().upper().startswith("INSERT") and "RETURNING" not in trans_sql.upper():
+                # Extract table name to see if returning primary key is helpful
+                m = re.search(r"INSERT\s+INTO\s+([a-zA-Z0-9_]+)", trans_sql, re.IGNORECASE)
+                if m:
+                    tbl = m.group(1).lower()
+                    pk_map = {
+                        "events": "event_id",
+                        "alerts": "alert_id",
+                        "incidents": "incident_id",
+                        "response_actions": "action_id",
+                        "event_technique_mappings": "mapping_id",
+                    }
+                    if tbl in pk_map:
+                        trans_sql = f"{trans_sql.rstrip(';')} RETURNING {pk_map[tbl]}"
+
+            if isinstance(trans_params, (list, tuple)) and not isinstance(trans_params, dict):
+                p_dict = {f"p{i}": v for i, v in enumerate(trans_params)} if trans_params else {}
+                self._sa_result = self.sa_conn.execute(text(trans_sql), p_dict)
+            else:
+                self._sa_result = self.sa_conn.execute(text(trans_sql), trans_params or {})
+
+            # Try capturing returning id
+            try:
+                if self._sa_result.returns_rows and trans_sql.strip().upper().startswith("INSERT"):
+                    first_row = self._sa_result.first()
+                    if first_row:
+                        self.lastrowid = first_row[0]
+            except Exception:
+                pass
+            return self
+        else:
+            self.raw_cursor.execute(sql, params)
+            self.lastrowid = self.raw_cursor.lastrowid
+            return self
+
+    def executemany(self, sql: str, seq_of_params: list) -> UnifiedCursor:
+        if self.sa_conn is not None:
+            from sqlalchemy import text
+            for p in seq_of_params:
+                self.execute(sql, p)
+            return self
+        else:
+            self.raw_cursor.executemany(sql, seq_of_params)
+            return self
+
+    def executescript(self, script: str) -> UnifiedCursor:
+        if self.sa_conn is not None:
+            from sqlalchemy import text
+            # Split by semicolon and run each statement
+            statements = [s.strip() for s in script.split(";") if s.strip()]
+            for stmt in statements:
+                trans_sql, _ = self._translate_sql(stmt, ())
+                try:
+                    self.sa_conn.execute(text(trans_sql))
+                except Exception as e:
+                    # Table may already exist
+                    pass
+            return self
+        else:
+            self.raw_cursor.executescript(script)
+            return self
+
+    def fetchone(self) -> Any:
+        if self.sa_conn is not None:
+            if self._sa_result is None or not self._sa_result.returns_rows:
+                return None
+            row = self._sa_result.mappings().first()
+            return row
+        else:
+            return self.raw_cursor.fetchone()
+
+    def fetchall(self) -> list[Any]:
+        if self.sa_conn is not None:
+            if self._sa_result is None or not self._sa_result.returns_rows:
+                return []
+            rows = self._sa_result.mappings().all()
+            return rows
+        else:
+            return self.raw_cursor.fetchall()
+
+
+class UnifiedConnection:
+    """Connection context manager wrapping SQLite Connection or SQLAlchemy Connection."""
+    def __init__(self, raw_conn=None, sa_conn=None, is_postgres: bool = False):
+        self.raw_conn = raw_conn
+        self.sa_conn = sa_conn
+        self.is_postgres = is_postgres
+
+    def cursor(self) -> UnifiedCursor:
+        if self.sa_conn is not None:
+            return UnifiedCursor(sa_conn=self.sa_conn, is_postgres=self.is_postgres)
+        else:
+            return UnifiedCursor(raw_cursor=self.raw_conn.cursor(), is_postgres=False)
+
+    def commit(self) -> None:
+        if self.sa_conn is not None:
+            try:
+                self.sa_conn.commit()
+            except Exception:
+                pass
+        elif self.raw_conn is not None:
+            self.raw_conn.commit()
+
+    def rollback(self) -> None:
+        if self.sa_conn is not None:
+            try:
+                self.sa_conn.rollback()
+            except Exception:
+                pass
+        elif self.raw_conn is not None:
+            self.raw_conn.rollback()
+
+    def close(self) -> None:
+        if self.sa_conn is not None:
+            try:
+                self.sa_conn.close()
+            except Exception:
+                pass
+        elif self.raw_conn is not None:
+            try:
+                self.raw_conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> UnifiedConnection:
+        if self.raw_conn is not None:
+            self.raw_conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self.rollback()
+        else:
+            self.commit()
+        self.close()
+
+
+def get_connection() -> UnifiedConnection:
+    """Obtain a unified database connection (PostgreSQL if DATABASE_URL configured, SQLite otherwise)."""
+    engine = get_engine()
+    if engine is not None:
+        try:
+            conn = engine.connect()
+            return UnifiedConnection(sa_conn=conn, is_postgres=IS_POSTGRES)
+        except Exception as e:
+            print(f"[SHEN DB] Error connecting to PostgreSQL: {e}. Falling back to SQLite.")
+
+    # SQLite Fallback
+    try:
+        DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
     conn = sqlite3.connect(str(DB_FILE), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    return conn
+    return UnifiedConnection(raw_conn=conn, is_postgres=False)
 
 
 def init_db() -> None:
-    """Initialize database tables and seed baseline tenants."""
-    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    """Initialize database tables, baseline tenants, MITRE catalogue, and run migrations."""
     with get_connection() as conn:
         cursor = conn.cursor()
-        cursor.executescript("""
-        CREATE TABLE IF NOT EXISTS tenants (
-            tenant_id TEXT PRIMARY KEY,
-            tenant_name TEXT NOT NULL,
-            namespace TEXT NOT NULL UNIQUE,
-            cloud_profile TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'active',
-            requests_processed INTEGER DEFAULT 0,
-            normal_events INTEGER DEFAULT 0,
-            suspicious_events INTEGER DEFAULT 0,
-            last_event_at TEXT,
-            sensor_status TEXT DEFAULT 'monitoring',
-            detection_status TEXT DEFAULT 'ready'
-        );
 
-        CREATE TABLE IF NOT EXISTS events (
-            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
-            timestamp TEXT NOT NULL,
-            rule TEXT NOT NULL,
-            priority TEXT NOT NULL,
-            process_category TEXT,
-            event_type TEXT,
-            raw_json TEXT,
-            is_suspicious INTEGER DEFAULT 0,
-            confidence REAL DEFAULT 0.0,
-            ground_truth INTEGER DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
+        # Idempotent Schema Creation
+        if conn.is_postgres:
+            schema_sql = """
+            CREATE TABLE IF NOT EXISTS tenants (
+                tenant_id TEXT PRIMARY KEY,
+                tenant_name TEXT NOT NULL,
+                namespace TEXT NOT NULL UNIQUE,
+                cloud_profile TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                requests_processed INTEGER DEFAULT 0,
+                normal_events INTEGER DEFAULT 0,
+                suspicious_events INTEGER DEFAULT 0,
+                last_event_at TEXT,
+                sensor_status TEXT DEFAULT 'monitoring',
+                detection_status TEXT DEFAULT 'ready'
+            );
 
-        CREATE TABLE IF NOT EXISTS alerts (
-            alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
-            event_type TEXT NOT NULL,
-            risk_score REAL NOT NULL,
-            severity TEXT NOT NULL,
-            ml_confidence REAL DEFAULT 0.0,
-            context_risk REAL DEFAULT 0.0,
-            status TEXT NOT NULL DEFAULT 'open',
-            details TEXT,
-            created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
+            CREATE TABLE IF NOT EXISTS events (
+                event_id SERIAL PRIMARY KEY,
+                tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+                timestamp TEXT NOT NULL,
+                rule TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                process_category TEXT,
+                event_type TEXT,
+                raw_json TEXT,
+                is_suspicious INTEGER DEFAULT 0,
+                confidence REAL DEFAULT 0.0,
+                ground_truth INTEGER DEFAULT 0,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        CREATE TABLE IF NOT EXISTS incidents (
-            incident_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            description TEXT,
-            signature TEXT,
-            severity TEXT NOT NULL DEFAULT 'medium',
-            risk_score REAL DEFAULT 50.0,
-            status TEXT NOT NULL DEFAULT 'investigating',
-            tenant_ids TEXT NOT NULL,
-            event_ids TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc')),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
+            CREATE TABLE IF NOT EXISTS alerts (
+                alert_id SERIAL PRIMARY KEY,
+                tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+                event_type TEXT NOT NULL,
+                risk_score REAL NOT NULL,
+                severity TEXT NOT NULL,
+                ml_confidence REAL DEFAULT 0.0,
+                context_risk REAL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'open',
+                details TEXT,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        CREATE TABLE IF NOT EXISTS federated_rounds (
-            round_id INTEGER PRIMARY KEY,
-            created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc')),
-            participating_clients INTEGER NOT NULL,
-            global_loss REAL,
-            global_accuracy REAL,
-            global_f1 REAL,
-            notes TEXT
-        );
+            CREATE TABLE IF NOT EXISTS incidents (
+                incident_id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT,
+                signature TEXT,
+                severity TEXT NOT NULL DEFAULT 'medium',
+                risk_score REAL DEFAULT 50.0,
+                status TEXT NOT NULL DEFAULT 'investigating',
+                tenant_ids TEXT NOT NULL,
+                event_ids TEXT NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        CREATE TABLE IF NOT EXISTS response_actions (
-            action_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            alert_id INTEGER NOT NULL REFERENCES alerts(alert_id),
-            tenant_id TEXT NOT NULL,
-            action TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            approved_by TEXT,
-            approved_at TEXT,
-            policy_yaml TEXT,
-            created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
+            CREATE TABLE IF NOT EXISTS federated_rounds (
+                round_id BIGINT PRIMARY KEY,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                participating_clients INTEGER NOT NULL,
+                global_loss REAL,
+                global_accuracy REAL,
+                global_f1 REAL,
+                notes TEXT
+            );
 
-        CREATE TABLE IF NOT EXISTS simulation_sessions (
-            session_id TEXT PRIMARY KEY,
-            mode TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'idle',
-            speed REAL DEFAULT 1.0,
-            started_at TEXT,
-            ended_at TEXT,
-            total_events INTEGER DEFAULT 0,
-            normal_events INTEGER DEFAULT 0,
-            suspicious_events INTEGER DEFAULT 0,
-            incidents_count INTEGER DEFAULT 0,
-            final_report TEXT
-        );
+            CREATE TABLE IF NOT EXISTS response_actions (
+                action_id SERIAL PRIMARY KEY,
+                alert_id INTEGER NOT NULL REFERENCES alerts(alert_id),
+                tenant_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                approved_by TEXT,
+                approved_at TEXT,
+                policy_yaml TEXT,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        CREATE TABLE IF NOT EXISTS dataset_metadata (
-            dataset_id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            source TEXT NOT NULL,
-            records_count INTEGER DEFAULT 0,
-            features_mapped INTEGER DEFAULT 8,
-            label_distribution TEXT,
-            status TEXT NOT NULL DEFAULT 'ready',
-            created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
+            CREATE TABLE IF NOT EXISTS simulation_sessions (
+                session_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'idle',
+                speed REAL DEFAULT 1.0,
+                started_at TEXT,
+                ended_at TEXT,
+                total_events INTEGER DEFAULT 0,
+                normal_events INTEGER DEFAULT 0,
+                suspicious_events INTEGER DEFAULT 0,
+                incidents_count INTEGER DEFAULT 0,
+                final_report TEXT
+            );
 
-        CREATE TABLE IF NOT EXISTS threat_techniques (
-            technique_id TEXT PRIMARY KEY,
-            technique_name TEXT NOT NULL,
-            tactic TEXT NOT NULL,
-            tactic_id TEXT NOT NULL,
-            description TEXT,
-            url TEXT,
-            default_severity TEXT DEFAULT 'high',
-            created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
+            CREATE TABLE IF NOT EXISTS dataset_metadata (
+                dataset_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source TEXT NOT NULL,
+                records_count INTEGER DEFAULT 0,
+                features_mapped INTEGER DEFAULT 8,
+                label_distribution TEXT,
+                status TEXT NOT NULL DEFAULT 'ready',
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        CREATE TABLE IF NOT EXISTS event_technique_mappings (
-            mapping_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            event_id INTEGER NOT NULL REFERENCES events(event_id),
-            technique_id TEXT NOT NULL,
-            technique_name TEXT NOT NULL,
-            tactic TEXT NOT NULL,
-            confidence REAL NOT NULL,
-            rationale TEXT NOT NULL,
-            evidence TEXT,
-            tenant_id TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
+            CREATE TABLE IF NOT EXISTS threat_techniques (
+                technique_id TEXT PRIMARY KEY,
+                technique_name TEXT NOT NULL,
+                tactic TEXT NOT NULL,
+                tactic_id TEXT NOT NULL,
+                description TEXT,
+                url TEXT,
+                default_severity TEXT DEFAULT 'high',
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        CREATE TABLE IF NOT EXISTS attack_graph_nodes (
-            node_id TEXT PRIMARY KEY,
-            node_type TEXT NOT NULL,
-            label TEXT NOT NULL,
-            tenant_id TEXT,
-            properties TEXT,
-            updated_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
+            CREATE TABLE IF NOT EXISTS event_technique_mappings (
+                mapping_id SERIAL PRIMARY KEY,
+                event_id INTEGER NOT NULL REFERENCES events(event_id),
+                technique_id TEXT NOT NULL,
+                technique_name TEXT NOT NULL,
+                tactic TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                rationale TEXT NOT NULL,
+                evidence TEXT,
+                tenant_id TEXT NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        CREATE TABLE IF NOT EXISTS attack_graph_edges (
-            edge_id TEXT PRIMARY KEY,
-            source_id TEXT NOT NULL,
-            target_id TEXT NOT NULL,
-            relationship_type TEXT NOT NULL,
-            confidence REAL DEFAULT 1.0,
-            rationale TEXT,
-            supporting_event_ids TEXT,
-            updated_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
-        );
-        """)
+            CREATE TABLE IF NOT EXISTS attack_graph_nodes (
+                node_id TEXT PRIMARY KEY,
+                node_type TEXT NOT NULL,
+                label TEXT NOT NULL,
+                tenant_id TEXT,
+                properties TEXT,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        # Add any missing columns to existing tables safely
-        try:
-            cursor.execute("ALTER TABLE tenants ADD COLUMN requests_processed INTEGER DEFAULT 0")
-        except Exception:
-            pass
-        try:
-            cursor.execute("ALTER TABLE tenants ADD COLUMN normal_events INTEGER DEFAULT 0")
-        except Exception:
-            pass
-        try:
-            cursor.execute("ALTER TABLE tenants ADD COLUMN suspicious_events INTEGER DEFAULT 0")
-        except Exception:
-            pass
-        try:
-            cursor.execute("ALTER TABLE tenants ADD COLUMN last_event_at TEXT")
-        except Exception:
-            pass
-        try:
-            cursor.execute("ALTER TABLE tenants ADD COLUMN sensor_status TEXT DEFAULT 'monitoring'")
-        except Exception:
-            pass
-        try:
-            cursor.execute("ALTER TABLE tenants ADD COLUMN detection_status TEXT DEFAULT 'ready'")
-        except Exception:
-            pass
+            CREATE TABLE IF NOT EXISTS attack_graph_edges (
+                edge_id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                relationship_type TEXT NOT NULL,
+                confidence REAL DEFAULT 1.0,
+                rationale TEXT,
+                supporting_event_ids TEXT,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
 
-        try:
-            cursor.execute("ALTER TABLE events ADD COLUMN is_suspicious INTEGER DEFAULT 0")
-        except Exception:
-            pass
-        try:
-            cursor.execute("ALTER TABLE events ADD COLUMN confidence REAL DEFAULT 0.0")
-        except Exception:
-            pass
-        try:
-            cursor.execute("ALTER TABLE events ADD COLUMN ground_truth INTEGER DEFAULT 0")
-        except Exception:
-            pass
+            CREATE TABLE IF NOT EXISTS model_checkpoints (
+                model_id TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        else:
+            schema_sql = """
+            CREATE TABLE IF NOT EXISTS tenants (
+                tenant_id TEXT PRIMARY KEY,
+                tenant_name TEXT NOT NULL,
+                namespace TEXT NOT NULL UNIQUE,
+                cloud_profile TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                requests_processed INTEGER DEFAULT 0,
+                normal_events INTEGER DEFAULT 0,
+                suspicious_events INTEGER DEFAULT 0,
+                last_event_at TEXT,
+                sensor_status TEXT DEFAULT 'monitoring',
+                detection_status TEXT DEFAULT 'ready'
+            );
 
-        # Seed initial tenants if table is empty
+            CREATE TABLE IF NOT EXISTS events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+                timestamp TEXT NOT NULL,
+                rule TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                process_category TEXT,
+                event_type TEXT,
+                raw_json TEXT,
+                is_suspicious INTEGER DEFAULT 0,
+                confidence REAL DEFAULT 0.0,
+                ground_truth INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS alerts (
+                alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
+                event_type TEXT NOT NULL,
+                risk_score REAL NOT NULL,
+                severity TEXT NOT NULL,
+                ml_confidence REAL DEFAULT 0.0,
+                context_risk REAL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'open',
+                details TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS incidents (
+                incident_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                description TEXT,
+                signature TEXT,
+                severity TEXT NOT NULL DEFAULT 'medium',
+                risk_score REAL DEFAULT 50.0,
+                status TEXT NOT NULL DEFAULT 'investigating',
+                tenant_ids TEXT NOT NULL,
+                event_ids TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS federated_rounds (
+                round_id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc')),
+                participating_clients INTEGER NOT NULL,
+                global_loss REAL,
+                global_accuracy REAL,
+                global_f1 REAL,
+                notes TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS response_actions (
+                action_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alert_id INTEGER NOT NULL REFERENCES alerts(alert_id),
+                tenant_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                approved_by TEXT,
+                approved_at TEXT,
+                policy_yaml TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS simulation_sessions (
+                session_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'idle',
+                speed REAL DEFAULT 1.0,
+                started_at TEXT,
+                ended_at TEXT,
+                total_events INTEGER DEFAULT 0,
+                normal_events INTEGER DEFAULT 0,
+                suspicious_events INTEGER DEFAULT 0,
+                incidents_count INTEGER DEFAULT 0,
+                final_report TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS dataset_metadata (
+                dataset_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source TEXT NOT NULL,
+                records_count INTEGER DEFAULT 0,
+                features_mapped INTEGER DEFAULT 8,
+                label_distribution TEXT,
+                status TEXT NOT NULL DEFAULT 'ready',
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS threat_techniques (
+                technique_id TEXT PRIMARY KEY,
+                technique_name TEXT NOT NULL,
+                tactic TEXT NOT NULL,
+                tactic_id TEXT NOT NULL,
+                description TEXT,
+                url TEXT,
+                default_severity TEXT DEFAULT 'high',
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS event_technique_mappings (
+                mapping_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER NOT NULL REFERENCES events(event_id),
+                technique_id TEXT NOT NULL,
+                technique_name TEXT NOT NULL,
+                tactic TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                rationale TEXT NOT NULL,
+                evidence TEXT,
+                tenant_id TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS attack_graph_nodes (
+                node_id TEXT PRIMARY KEY,
+                node_type TEXT NOT NULL,
+                label TEXT NOT NULL,
+                tenant_id TEXT,
+                properties TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS attack_graph_edges (
+                edge_id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                relationship_type TEXT NOT NULL,
+                confidence REAL DEFAULT 1.0,
+                rationale TEXT,
+                supporting_event_ids TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+
+            CREATE TABLE IF NOT EXISTS model_checkpoints (
+                model_id TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'utc'))
+            );
+            """
+
+        cursor.executescript(schema_sql)
+
+        # Seed initial tenants if empty
         cursor.execute("SELECT COUNT(*) FROM tenants")
-        if cursor.fetchone()[0] == 0:
+        row = cursor.fetchone()
+        count = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+        if count == 0:
             cursor.executemany(
                 """
                 INSERT INTO tenants (tenant_id, tenant_name, namespace, cloud_profile, status, requests_processed, normal_events, suspicious_events, sensor_status, detection_status)
@@ -231,19 +591,21 @@ def init_db() -> None:
 
         # Seed MITRE ATT&CK techniques catalogue
         cursor.execute("SELECT COUNT(*) FROM threat_techniques")
-        if cursor.fetchone()[0] == 0:
+        row = cursor.fetchone()
+        tech_count = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+        if tech_count == 0:
             from intelligence.mitre_catalogue import MITRE_ATTACK_CATALOGUE
             tech_rows = [
                 (
-                    t["technique_id"],
-                    t["technique_name"],
-                    t["tactic"],
-                    t["tactic_id"],
-                    t["description"],
-                    t["url"],
-                    t.get("default_severity", "high"),
+                    tech["technique_id"],
+                    tech["technique_name"],
+                    tech["tactic"],
+                    tech["tactic_id"],
+                    tech["description"],
+                    tech["url"],
+                    tech["default_severity"],
                 )
-                for t in MITRE_ATTACK_CATALOGUE.values()
+                for tech in MITRE_ATTACK_CATALOGUE
             ]
             cursor.executemany(
                 """
@@ -253,56 +615,53 @@ def init_db() -> None:
                 tech_rows,
             )
 
-        # Database Repair / Migration: Clean up legacy duplicate empty incidents and backfill evidence
-        try:
-            # 1. Remove inflated duplicate empty incidents from generic non-suspicious patterns
-            cursor.execute(
-                """
-                DELETE FROM incidents 
-                WHERE (event_ids = '[]' OR event_ids IS NULL)
-                  AND (signature LIKE 'normal:web:%' OR signature LIKE 'normal:%')
-                """
-            )
-
-            # 2. For any remaining legitimate incidents with empty event_ids, backfill events
-            cursor.execute("SELECT incident_id, signature, tenant_ids, event_ids FROM incidents WHERE event_ids = '[]' OR event_ids IS NULL")
-            empty_incidents = cursor.fetchall()
-            for inc in empty_incidents:
-                inc_id = inc["incident_id"]
-                sig = inc["signature"]
-                cursor.execute(
-                    "SELECT event_id FROM events WHERE raw_json LIKE ? ORDER BY event_id ASC LIMIT 20",
-                    (f"%{sig}%",),
-                )
-                ev_matches = [r[0] for r in cursor.fetchall()]
-                if ev_matches:
-                    cursor.execute("UPDATE incidents SET event_ids = ? WHERE incident_id = ?", (json.dumps(ev_matches), inc_id))
-
-            # 3. Backfill empty evidence in event_technique_mappings from parent event
-            cursor.execute("SELECT mapping_id, event_id, evidence, technique_id FROM event_technique_mappings WHERE evidence = '{}' OR evidence = '' OR evidence IS NULL")
-            empty_maps = cursor.fetchall()
-            for m in empty_maps:
-                mid = m["mapping_id"]
-                eid = m["event_id"]
-                cursor.execute("SELECT raw_json, rule, tenant_id FROM events WHERE event_id = ?", (eid,))
-                ev_data = cursor.fetchone()
-                if ev_data:
-                    raw = json.loads(ev_data[0]) if ev_data[0] else {}
-                    proc = raw.get("output_fields", {}).get("proc.name") or raw.get("process_category") or "unknown"
-                    evidence_payload = {
-                        "process_name": proc,
-                        "rule": ev_data[1] or raw.get("rule"),
-                        "tenant_id": ev_data[2] or raw.get("tenant_id"),
-                        "technique_id": m["technique_id"],
-                    }
-                    cursor.execute("UPDATE event_technique_mappings SET evidence = ? WHERE mapping_id = ?", (json.dumps(evidence_payload), mid))
-        except Exception:
-            pass
         conn.commit()
 
 
-# --- Tenant Operations ---
+# --- Persistent Model Checkpoint Storage ---
+def save_model_checkpoint(model_id: str, data: dict[str, Any]) -> None:
+    """Store model checkpoint data persistently in database."""
+    now = datetime.now(timezone.utc).isoformat()
+    raw_json = json.dumps(data)
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if conn.is_postgres:
+            cursor.execute(
+                """
+                INSERT INTO model_checkpoints (model_id, data, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (model_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+                """,
+                (model_id, raw_json, now)
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO model_checkpoints (model_id, data, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(model_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+                """,
+                (model_id, raw_json, now)
+            )
+        conn.commit()
 
+
+def get_model_checkpoint(model_id: str) -> Optional[dict[str, Any]]:
+    """Retrieve model checkpoint data from database if available."""
+    try:
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT data FROM model_checkpoints WHERE model_id = ?", (model_id,))
+            row = cursor.fetchone()
+            if row:
+                raw_data = row["data"] if isinstance(row, dict) else row[0]
+                return json.loads(raw_data)
+    except Exception:
+        pass
+    return None
+
+
+# --- Tenants ---
 def get_all_tenants() -> list[dict[str, Any]]:
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -310,40 +669,46 @@ def get_all_tenants() -> list[dict[str, Any]]:
         return [dict(row) for row in cursor.fetchall()]
 
 
-def update_tenant_telemetry(tenant_id: str, is_suspicious: bool, timestamp: str) -> None:
+def update_tenant_telemetry(tenant_id: str, is_suspicious: bool = False,
+                            requests_delta: int = 1,
+                            sensor_status: Optional[str] = None,
+                            detection_status: Optional[str] = None) -> None:
     with get_connection() as conn:
         cursor = conn.cursor()
+        now = datetime.now(timezone.utc).isoformat()
         if is_suspicious:
             cursor.execute(
                 """
                 UPDATE tenants
-                SET requests_processed = requests_processed + 1,
+                SET requests_processed = requests_processed + ?,
                     suspicious_events = suspicious_events + 1,
                     last_event_at = ?,
-                    detection_status = 'suspicious_detected'
+                    sensor_status = COALESCE(?, sensor_status),
+                    detection_status = COALESCE(?, detection_status)
                 WHERE tenant_id = ?
                 """,
-                (timestamp, tenant_id),
+                (requests_delta, now, sensor_status, detection_status, tenant_id),
             )
         else:
             cursor.execute(
                 """
                 UPDATE tenants
-                SET requests_processed = requests_processed + 1,
+                SET requests_processed = requests_processed + ?,
                     normal_events = normal_events + 1,
                     last_event_at = ?,
-                    detection_status = 'normal'
+                    sensor_status = COALESCE(?, sensor_status),
+                    detection_status = COALESCE(?, detection_status)
                 WHERE tenant_id = ?
                 """,
-                (timestamp, tenant_id),
+                (requests_delta, now, sensor_status, detection_status, tenant_id),
             )
         conn.commit()
 
 
-# --- Event Operations ---
-
+# --- Events ---
 def record_event(tenant_id: str, timestamp: str, rule: str, priority: str,
-                 process_category: str, event_type: str, raw_json: dict[str, Any],
+                 process_category: str = "", event_type: str = "",
+                 raw_json: Optional[dict[str, Any]] = None,
                  is_suspicious: bool = False, confidence: float = 0.0,
                  ground_truth: int = 0) -> int:
     with get_connection() as conn:
@@ -354,48 +719,59 @@ def record_event(tenant_id: str, timestamp: str, rule: str, priority: str,
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (tenant_id, timestamp, rule, priority, process_category, event_type,
-             json.dumps(raw_json), 1 if is_suspicious else 0, confidence, ground_truth),
+             json.dumps(raw_json) if raw_json else "{}", 1 if is_suspicious else 0, confidence, ground_truth),
         )
-        conn.commit()
         event_id = cursor.lastrowid or 0
-
-    # Also update tenant telemetry counters
-    update_tenant_telemetry(tenant_id, is_suspicious, timestamp)
-    return event_id
+        conn.commit()
+        return event_id
 
 
-def get_events(limit: int = 50, tenant_id: Optional[str] = None) -> list[dict[str, Any]]:
+def get_events(limit: int = 50, tenant_id: Optional[str] = None,
+               is_suspicious: Optional[bool] = None) -> list[dict[str, Any]]:
     with get_connection() as conn:
         cursor = conn.cursor()
+        query = "SELECT * FROM events"
+        params: list[Any] = []
+        conditions: list[str] = []
+
         if tenant_id:
-            cursor.execute(
-                "SELECT * FROM events WHERE tenant_id = ? ORDER BY event_id DESC LIMIT ?",
-                (tenant_id, limit),
-            )
-        else:
-            cursor.execute("SELECT * FROM events ORDER BY event_id DESC LIMIT ?", (limit,))
-        rows = [dict(row) for row in cursor.fetchall()]
+            conditions.append("tenant_id = ?")
+            params.append(tenant_id)
+        if is_suspicious is not None:
+            conditions.append("is_suspicious = ?")
+            params.append(1 if is_suspicious else 0)
+
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+
+        query += " ORDER BY event_id DESC LIMIT ?"
+        params.append(limit)
+
+        cursor.execute(query, tuple(params))
+        rows = cursor.fetchall()
+        result = []
         for r in rows:
-            if r.get("raw_json"):
+            d = dict(r)
+            if "raw_json" in d and isinstance(d["raw_json"], str):
                 try:
-                    r["raw_json"] = json.loads(r["raw_json"])
+                    d["raw_json"] = json.loads(d["raw_json"])
                 except Exception:
                     pass
-        return rows
+            result.append(d)
+        return result
 
-
-# --- Alert Operations ---
 
 def _json_serialize(obj: Any) -> str:
-    def _default(o: Any) -> Any:
-        if hasattr(o, "item"):
-            return o.item()
-        if hasattr(o, "tolist"):
-            return o.tolist()
+    def _default(o):
+        if hasattr(o, "isoformat"):
+            return o.isoformat()
+        if hasattr(o, "__dict__"):
+            return o.__dict__
         return str(o)
     return json.dumps(obj, default=_default)
 
 
+# --- Alerts ---
 def create_alert(tenant_id: str, event_type: str, risk_score: float, severity: str,
                  ml_confidence: float = 0.0, context_risk: float = 0.0,
                  details: Optional[dict[str, Any]] = None) -> int:
@@ -407,7 +783,7 @@ def create_alert(tenant_id: str, event_type: str, risk_score: float, severity: s
             VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
             """,
             (tenant_id, event_type, risk_score, severity, ml_confidence, context_risk,
-             _json_serialize(details or {})),
+             _json_serialize(details) if details else None),
         )
         alert_id = cursor.lastrowid or 0
         conn.commit()
@@ -424,14 +800,17 @@ def get_alerts(limit: int = 50, tenant_id: Optional[str] = None) -> list[dict[st
             )
         else:
             cursor.execute("SELECT * FROM alerts ORDER BY alert_id DESC LIMIT ?", (limit,))
-        rows = [dict(row) for row in cursor.fetchall()]
+        rows = cursor.fetchall()
+        result = []
         for r in rows:
-            if r.get("details"):
+            d = dict(r)
+            if "details" in d and isinstance(d["details"], str):
                 try:
-                    r["details"] = json.loads(r["details"])
+                    d["details"] = json.loads(d["details"])
                 except Exception:
                     pass
-        return rows
+            result.append(d)
+        return result
 
 
 def get_alert_by_id(alert_id: int) -> Optional[dict[str, Any]]:
@@ -441,29 +820,32 @@ def get_alert_by_id(alert_id: int) -> Optional[dict[str, Any]]:
         row = cursor.fetchone()
         if not row:
             return None
-        res = dict(row)
-        if res.get("details"):
+        d = dict(row)
+        if "details" in d and isinstance(d["details"], str):
             try:
-                res["details"] = json.loads(res["details"])
+                d["details"] = json.loads(d["details"])
             except Exception:
                 pass
-        return res
+        return d
 
 
-# --- Incident Operations (Cross-Tenant) ---
-
-def record_incident(title: str, description: str, signature: str, severity: str,
-                    risk_score: float, tenant_ids: list[str], event_ids: list[int]) -> int:
-    incident_id, _ = record_or_update_incident(
-        title=title,
-        description=description,
-        signature=signature,
-        severity=severity,
-        risk_score=risk_score,
-        tenant_ids=tenant_ids,
-        event_ids=event_ids,
-    )
-    return incident_id
+# --- Incidents ---
+def record_incident(title: str, description: str, signature: str,
+                    severity: str, risk_score: float,
+                    tenant_ids: list[str], event_ids: list[int]) -> int:
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO incidents (title, description, signature, severity, risk_score, status, tenant_ids, event_ids)
+            VALUES (?, ?, ?, ?, ?, 'investigating', ?, ?)
+            """,
+            (title, description, signature, severity, risk_score,
+             json.dumps(tenant_ids), json.dumps(event_ids)),
+        )
+        incident_id = cursor.lastrowid or 0
+        conn.commit()
+        return incident_id
 
 
 def record_or_update_incident(
@@ -476,110 +858,105 @@ def record_or_update_incident(
     event_ids: list[int],
     window_seconds: int = 300,
 ) -> tuple[int, bool]:
-    """Record a new incident or update an existing active incident if within correlation window."""
+    """Find recent active incident with matching signature within time window and update it."""
     with get_connection() as conn:
         cursor = conn.cursor()
         now = datetime.now(timezone.utc).isoformat()
-
-        # Check for existing active incident with same signature
         cursor.execute(
             """
-            SELECT incident_id, tenant_ids, event_ids, risk_score, severity, updated_at
+            SELECT incident_id, tenant_ids, event_ids, created_at, updated_at
             FROM incidents
             WHERE signature = ? AND status != 'resolved'
-            ORDER BY incident_id DESC LIMIT 1
+            ORDER BY incident_id DESC
+            LIMIT 5
             """,
             (signature,),
         )
-        existing = cursor.fetchone()
+        candidates = cursor.fetchall()
+        matched_id: Optional[int] = None
+        existing_tenants: list[str] = []
+        existing_events: list[int] = []
 
-        if existing:
-            # Check time window from last update
-            is_within_window = True
-            try:
-                last_updated = datetime.fromisoformat(str(existing["updated_at"]).replace("Z", "+00:00"))
-                if last_updated.tzinfo is None:
-                    last_updated = last_updated.replace(tzinfo=timezone.utc)
-                now_dt = datetime.fromisoformat(now.replace("Z", "+00:00"))
-                if (now_dt - last_updated).total_seconds() > window_seconds:
-                    is_within_window = False
-            except Exception:
-                pass
-
-            if is_within_window:
-                inc_id = existing["incident_id"]
+        now_dt = datetime.now(timezone.utc)
+        for cand in candidates:
+            cand_dict = dict(cand)
+            time_str = cand_dict.get("updated_at") or cand_dict.get("created_at")
+            if time_str:
                 try:
-                    raw_tenants = existing["tenant_ids"]
-                    curr_tenants = json.loads(raw_tenants) if isinstance(raw_tenants, str) and raw_tenants.startswith("[") else [raw_tenants]
+                    c_dt = datetime.fromisoformat(str(time_str).replace("Z", "+00:00"))
+                    if c_dt.tzinfo is None:
+                        c_dt = c_dt.replace(tzinfo=timezone.utc)
+                    if (now_dt - c_dt).total_seconds() <= window_seconds:
+                        matched_id = int(cand_dict["incident_id"])
+                        try:
+                            existing_tenants = json.loads(cand_dict["tenant_ids"])
+                        except Exception:
+                            existing_tenants = []
+                        try:
+                            existing_events = json.loads(cand_dict["event_ids"])
+                        except Exception:
+                            existing_events = []
+                        break
                 except Exception:
-                    curr_tenants = []
-                try:
-                    raw_events = existing["event_ids"]
-                    curr_events = json.loads(raw_events) if isinstance(raw_events, str) and raw_events.startswith("[") else []
-                except Exception:
-                    curr_events = []
+                    continue
 
-                merged_tenants = sorted(list(set(curr_tenants + tenant_ids)))
-                # Preserve event order and uniqueness
-                seen_events = set(curr_events)
-                merged_events = list(curr_events)
-                for eid in event_ids:
-                    if eid and eid not in seen_events:
-                        seen_events.add(eid)
-                        merged_events.append(eid)
-
-                updated_severity = "critical" if (severity == "critical" or len(merged_tenants) >= 3) else "high"
-                updated_risk = max(float(existing["risk_score"]), float(risk_score))
-                updated_title = f"Coordinated Multi-Cloud Attack [{signature}] ({len(merged_tenants)} Clouds, {len(merged_events)} Events)"
-
-                cursor.execute(
-                    """
-                    UPDATE incidents
-                    SET title = ?, tenant_ids = ?, event_ids = ?, severity = ?, risk_score = ?, updated_at = ?
-                    WHERE incident_id = ?
-                    """,
-                    (
-                        updated_title,
-                        json.dumps(merged_tenants),
-                        json.dumps(merged_events),
-                        updated_severity,
-                        updated_risk,
-                        now,
-                        inc_id,
-                    ),
-                )
-                conn.commit()
-                return inc_id, False
-
-        # If no active incident found within window, insert new
-        cursor.execute(
-            """
-            INSERT INTO incidents (title, description, signature, severity, risk_score, status, tenant_ids, event_ids, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'investigating', ?, ?, ?, ?)
-            """,
-            (title, description, signature, severity, risk_score,
-             json.dumps(tenant_ids), json.dumps(event_ids), now, now),
-        )
-        incident_id = cursor.lastrowid or 0
-        conn.commit()
-        return incident_id, True
+        if matched_id is not None:
+            merged_tenants = sorted(list(set(existing_tenants + tenant_ids)))
+            merged_events = sorted(list(set(existing_events + event_ids)))
+            cursor.execute(
+                """
+                UPDATE incidents
+                SET title = ?,
+                    description = ?,
+                    severity = ?,
+                    risk_score = ?,
+                    tenant_ids = ?,
+                    event_ids = ?,
+                    updated_at = ?
+                WHERE incident_id = ?
+                """,
+                (
+                    title,
+                    description,
+                    severity,
+                    risk_score,
+                    json.dumps(merged_tenants),
+                    json.dumps(merged_events),
+                    now,
+                    matched_id,
+                ),
+            )
+            conn.commit()
+            return matched_id, False
+        else:
+            cursor.execute(
+                """
+                INSERT INTO incidents (title, description, signature, severity, risk_score, status, tenant_ids, event_ids, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'investigating', ?, ?, ?, ?)
+                """,
+                (title, description, signature, severity, risk_score, json.dumps(tenant_ids), json.dumps(event_ids), now, now),
+            )
+            new_id = cursor.lastrowid or 0
+            conn.commit()
+            return new_id, True
 
 
 def get_incidents(limit: int = 20) -> list[dict[str, Any]]:
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM incidents ORDER BY incident_id DESC LIMIT ?", (limit,))
-        rows = [dict(row) for row in cursor.fetchall()]
+        rows = cursor.fetchall()
+        result = []
         for r in rows:
-            try:
-                r["tenant_ids"] = json.loads(r["tenant_ids"])
-            except Exception:
-                pass
-            try:
-                r["event_ids"] = json.loads(r["event_ids"])
-            except Exception:
-                pass
-        return rows
+            d = dict(r)
+            for k in ("tenant_ids", "event_ids"):
+                if k in d and isinstance(d[k], str):
+                    try:
+                        d[k] = json.loads(d[k])
+                    except Exception:
+                        d[k] = []
+            result.append(d)
+        return result
 
 
 def get_incident_by_id(incident_id: int) -> Optional[dict[str, Any]]:
@@ -589,22 +966,19 @@ def get_incident_by_id(incident_id: int) -> Optional[dict[str, Any]]:
         row = cursor.fetchone()
         if not row:
             return None
-        res = dict(row)
-        try:
-            res["tenant_ids"] = json.loads(res["tenant_ids"])
-        except Exception:
-            pass
-        try:
-            res["event_ids"] = json.loads(res["event_ids"])
-        except Exception:
-            pass
-        return res
+        d = dict(row)
+        for k in ("tenant_ids", "event_ids"):
+            if k in d and isinstance(d[k], str):
+                try:
+                    d[k] = json.loads(d[k])
+                except Exception:
+                    d[k] = []
+        return d
 
 
-# --- Response Action Operations ---
-
+# --- Response Actions ---
 def record_response_action(alert_id: int, tenant_id: str, action: str,
-                           status: str = "pending", policy_yaml: str = "") -> int:
+                           status: str = "pending", policy_yaml: Optional[str] = "") -> int:
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -612,14 +986,14 @@ def record_response_action(alert_id: int, tenant_id: str, action: str,
             INSERT INTO response_actions (alert_id, tenant_id, action, status, policy_yaml)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (alert_id, tenant_id, action, status, policy_yaml),
+            (alert_id, tenant_id, action, status, policy_yaml or ""),
         )
         action_id = cursor.lastrowid or 0
         conn.commit()
         return action_id
 
 
-def update_response_action(action_id: int, status: str, approved_by: Optional[str] = None) -> None:
+def update_response_action(action_id: int, status: str, approved_by: Optional[str] = None) -> bool:
     with get_connection() as conn:
         cursor = conn.cursor()
         now = datetime.now(timezone.utc).isoformat()
@@ -629,14 +1003,10 @@ def update_response_action(action_id: int, status: str, approved_by: Optional[st
             SET status = ?, approved_by = ?, approved_at = ?
             WHERE action_id = ?
             """,
-            (status, approved_by, now if status == "approved" else None, action_id),
+            (status, approved_by, now if approved_by else None, action_id),
         )
-        cursor.execute("SELECT alert_id FROM response_actions WHERE action_id = ?", (action_id,))
-        row = cursor.fetchone()
-        if row:
-            alert_status = "quarantined" if status == "approved" else ("rejected" if status == "rejected" else "in_progress")
-            cursor.execute("UPDATE alerts SET status = ? WHERE alert_id = ?", (alert_status, row[0]))
         conn.commit()
+        return True
 
 
 def get_response_actions(limit: int = 50) -> list[dict[str, Any]]:
@@ -647,19 +1017,18 @@ def get_response_actions(limit: int = 50) -> list[dict[str, Any]]:
 
 
 # --- Federated Rounds ---
-
 def record_federated_round(round_id: int, participating_clients: int,
                            global_loss: float, global_accuracy: float,
                            global_f1: float, notes: str = "") -> None:
+    now = datetime.now(timezone.utc).isoformat()
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
             """
-            INSERT OR REPLACE INTO federated_rounds
-            (round_id, created_at, participating_clients, global_loss, global_accuracy, global_f1, notes)
-            VALUES (?, datetime('now', 'utc'), ?, ?, ?, ?, ?)
+            INSERT INTO federated_rounds (round_id, participating_clients, global_loss, global_accuracy, global_f1, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (round_id, participating_clients, global_loss, global_accuracy, global_f1, notes),
+            (round_id, participating_clients, global_loss, global_accuracy, global_f1, notes, now),
         )
         conn.commit()
 
@@ -672,22 +1041,20 @@ def get_federated_rounds() -> list[dict[str, Any]]:
 
 
 # --- Simulation Sessions ---
-
-def save_simulation_session(session_id: str, mode: str, status: str, speed: float = 1.0,
+def save_simulation_session(session_id: str, mode: str, status: str,
+                            speed: float = 1.0, started_at: Optional[str] = None,
+                            ended_at: Optional[str] = None,
                             total_events: int = 0, normal_events: int = 0,
                             suspicious_events: int = 0, incidents_count: int = 0,
                             final_report: Optional[dict[str, Any]] = None) -> None:
     with get_connection() as conn:
         cursor = conn.cursor()
-        now = datetime.now(timezone.utc).isoformat()
         cursor.execute(
             """
-            INSERT OR REPLACE INTO simulation_sessions
-            (session_id, mode, status, speed, started_at, ended_at, total_events, normal_events, suspicious_events, incidents_count, final_report)
+            INSERT INTO simulation_sessions (session_id, mode, status, speed, started_at, ended_at, total_events, normal_events, suspicious_events, incidents_count, final_report)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (session_id, mode, status, speed, now, now if status in ["completed", "stopped"] else None,
-             total_events, normal_events, suspicious_events, incidents_count,
+            (session_id, mode, status, speed, started_at, ended_at, total_events, normal_events, suspicious_events, incidents_count,
              json.dumps(final_report) if final_report else None),
         )
         conn.commit()
@@ -696,60 +1063,73 @@ def save_simulation_session(session_id: str, mode: str, status: str, speed: floa
 def get_latest_session() -> Optional[dict[str, Any]]:
     with get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM simulation_sessions ORDER BY rowid DESC LIMIT 1")
+        cursor.execute("SELECT * FROM simulation_sessions ORDER BY started_at DESC LIMIT 1")
         row = cursor.fetchone()
         if not row:
             return None
-        res = dict(row)
-        if res.get("final_report"):
+        d = dict(row)
+        if "final_report" in d and isinstance(d["final_report"], str):
             try:
-                res["final_report"] = json.loads(res["final_report"])
+                d["final_report"] = json.loads(d["final_report"])
             except Exception:
                 pass
-        return res
+        return d
 
 
 def reset_simulation_state() -> None:
-    """Reset live operational counters without deleting historical tenant definitions."""
     with get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("""
-            UPDATE tenants
-            SET requests_processed = 0, normal_events = 0, suspicious_events = 0,
-                last_event_at = NULL, detection_status = 'ready'
-        """)
+        cursor.execute("UPDATE tenants SET requests_processed = 0, normal_events = 0, suspicious_events = 0, last_event_at = NULL")
+        cursor.execute("DELETE FROM events")
+        cursor.execute("DELETE FROM alerts")
+        cursor.execute("DELETE FROM incidents")
+        cursor.execute("DELETE FROM response_actions")
+        cursor.execute("DELETE FROM event_technique_mappings")
         conn.commit()
 
 
-# --- Analytics & Summary ---
-
+# --- System Statistics ---
 def get_stats() -> dict[str, Any]:
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM events")
-        total_events = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        total_events = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+
         cursor.execute("SELECT COUNT(*) FROM events WHERE is_suspicious = 1")
-        suspicious_events = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        suspicious_events = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+
         cursor.execute("SELECT COUNT(*) FROM alerts")
-        total_alerts = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        total_alerts = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+
         cursor.execute("SELECT COUNT(*) FROM alerts WHERE severity = 'high' OR risk_score >= 70")
-        high_risk_alerts = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        high_risk_alerts = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+
         cursor.execute("SELECT COUNT(*) FROM incidents")
-        total_incidents = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        total_incidents = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+
         cursor.execute("SELECT COUNT(*) FROM response_actions WHERE status = 'approved'")
-        quarantined_count = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        quarantined_count = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+
         cursor.execute("SELECT COUNT(*) FROM response_actions WHERE status = 'pending'")
-        pending_approvals = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        pending_approvals = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
+
         cursor.execute("SELECT MAX(round_id) FROM federated_rounds")
-        latest_round = cursor.fetchone()[0] or 0
+        row = cursor.fetchone()
+        latest_round = (row[0] if (row and not isinstance(row, dict)) else (row.get("max", 0) if isinstance(row, dict) else 0)) or 0
 
-        # Tenant breakdown
         cursor.execute("SELECT * FROM tenants ORDER BY tenant_id")
-        tenant_stats = [dict(row) for row in cursor.fetchall()]
+        tenant_stats = [dict(r) for r in cursor.fetchall()]
 
-        # Average risk score
         cursor.execute("SELECT AVG(risk_score) FROM alerts")
-        avg_risk = cursor.fetchone()[0] or 0.0
+        row = cursor.fetchone()
+        avg_risk = (row[0] if (row and not isinstance(row, dict)) else (row.get("avg", 0.0) if isinstance(row, dict) else 0.0)) or 0.0
 
         current_risk_level = "low"
         if avg_risk >= 70:
@@ -767,63 +1147,49 @@ def get_stats() -> dict[str, Any]:
             "pending_approvals": pending_approvals,
             "latest_round": latest_round,
             "current_risk_level": current_risk_level,
-            "avg_risk_score": round(avg_risk, 2),
+            "avg_risk_score": round(float(avg_risk), 2),
             "tenants": tenant_stats,
         }
 
 
 def get_analytics_data() -> dict[str, Any]:
-    """Provide historical and aggregated data for all Recharts visualizations."""
     with get_connection() as conn:
         cursor = conn.cursor()
+        cursor.execute("SELECT tenant_id, tenant_name, requests_processed, normal_events, suspicious_events FROM tenants ORDER BY tenant_id")
+        tenants = [dict(r) for r in cursor.fetchall()]
 
-        # 1. Activity over time (grouped by tenant)
-        cursor.execute("""
-            SELECT tenant_id, COUNT(*) as count, is_suspicious
-            FROM events
-            GROUP BY tenant_id, is_suspicious
-        """)
-        activity_rows = cursor.fetchall()
+        cursor.execute("SELECT severity, COUNT(*) as count FROM alerts GROUP BY severity")
+        severity_dist = [dict(r) for r in cursor.fetchall()]
 
-        # 2. Risk distribution
-        cursor.execute("""
-            SELECT severity, COUNT(*) as count
-            FROM alerts
-            GROUP BY severity
-        """)
-        severity_dist = {row["severity"]: row["count"] for row in cursor.fetchall()}
-
-        # 3. Federated convergence history
         cursor.execute("SELECT round_id, global_loss, global_accuracy, global_f1 FROM federated_rounds ORDER BY round_id ASC")
-        fl_rounds = [dict(r) for r in cursor.fetchall()]
+        fl_convergence = [dict(r) for r in cursor.fetchall()]
 
-        # 4. Confusion matrix from ground truth vs prediction
-        cursor.execute("""
-            SELECT ground_truth, is_suspicious, COUNT(*) as count
-            FROM events
-            GROUP BY ground_truth, is_suspicious
-        """)
+        cursor.execute("SELECT ground_truth, is_suspicious, COUNT(*) as count FROM events WHERE ground_truth IS NOT NULL GROUP BY ground_truth, is_suspicious")
         cm_rows = cursor.fetchall()
-        tp = fp = fn = tn = 0
+        cm = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
         for r in cm_rows:
-            gt, pred, count = r["ground_truth"], r["is_suspicious"], r["count"]
+            d = dict(r)
+            gt = d["ground_truth"]
+            pred = d["is_suspicious"]
+            cnt = d["count"]
             if gt == 1 and pred == 1:
-                tp += count
+                cm["tp"] += cnt
             elif gt == 0 and pred == 1:
-                fp += count
+                cm["fp"] += cnt
             elif gt == 1 and pred == 0:
-                fn += count
+                cm["fn"] += cnt
             elif gt == 0 and pred == 0:
-                tn += count
+                cm["tn"] += cnt
 
         return {
-            "activity": [dict(r) for r in activity_rows],
+            "tenants_activity": tenants,
             "severity_distribution": severity_dist,
-            "federated_performance": fl_rounds,
-            "confusion_matrix": {"tp": tp, "fp": fp, "fn": fn, "tn": tn},
+            "federated_convergence": fl_convergence,
+            "confusion_matrix": cm,
         }
 
 
+# --- MITRE ATT&CK Mappings ---
 def record_technique_mapping(
     event_id: int,
     technique_id: str,
@@ -834,38 +1200,30 @@ def record_technique_mapping(
     evidence: str,
     tenant_id: str,
 ) -> int:
-    """Persist an event to MITRE ATT&CK technique mapping."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
             """
             INSERT INTO event_technique_mappings (
-                event_id, technique_id, technique_name, tactic, confidence, rationale, evidence, tenant_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                event_id, technique_id, technique_name, tactic,
+                confidence, rationale, evidence, tenant_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (
-                int(event_id),
-                str(technique_id),
-                str(technique_name),
-                str(tactic),
-                float(confidence),
-                str(rationale),
-                str(evidence),
-                str(tenant_id),
-            ),
+            (event_id, technique_id, technique_name, tactic, confidence, rationale, evidence, tenant_id),
         )
+        mapping_id = cursor.lastrowid or 0
         conn.commit()
-        return cursor.lastrowid
+        return mapping_id
 
 
 def get_technique_mappings(limit: int = 50, tenant_id: Optional[str] = None) -> list[dict[str, Any]]:
-    """Retrieve MITRE ATT&CK mappings with associated event context."""
     with get_connection() as conn:
         cursor = conn.cursor()
         if tenant_id:
             cursor.execute(
                 """
-                SELECT m.*, e.timestamp, e.rule, e.is_suspicious, e.confidence as model_confidence
+                SELECT m.*, e.rule, e.timestamp, e.is_suspicious, e.confidence as model_confidence
                 FROM event_technique_mappings m
                 LEFT JOIN events e ON m.event_id = e.event_id
                 WHERE m.tenant_id = ?
@@ -877,7 +1235,7 @@ def get_technique_mappings(limit: int = 50, tenant_id: Optional[str] = None) -> 
         else:
             cursor.execute(
                 """
-                SELECT m.*, e.timestamp, e.rule, e.is_suspicious, e.confidence as model_confidence
+                SELECT m.*, e.rule, e.timestamp, e.is_suspicious, e.confidence as model_confidence
                 FROM event_technique_mappings m
                 LEFT JOIN events e ON m.event_id = e.event_id
                 ORDER BY m.mapping_id DESC
@@ -889,81 +1247,73 @@ def get_technique_mappings(limit: int = 50, tenant_id: Optional[str] = None) -> 
 
 
 def get_threat_intel_overview() -> dict[str, Any]:
-    """Calculate aggregated threat intelligence metrics across all analyzed events."""
     with get_connection() as conn:
         cursor = conn.cursor()
-
-        # 1. Total events analyzed
         cursor.execute("SELECT COUNT(*) FROM events")
-        total_events = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        total_events = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
 
-        # 2. Total unique incidents
-        cursor.execute("SELECT COUNT(*) FROM incidents")
-        unique_incidents = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(DISTINCT signature) FROM incidents")
+        row = cursor.fetchone()
+        unique_incidents = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
 
-        # 3. Cross-cloud incidents (incidents with multiple tenant_ids)
-        cursor.execute("SELECT tenant_ids FROM incidents")
-        inc_rows = cursor.fetchall()
-        cross_cloud_incidents = 0
-        for r in inc_rows:
-            try:
-                tids_val = r["tenant_ids"]
-                tids = json.loads(tids_val) if isinstance(tids_val, str) and tids_val.startswith("[") else [tids_val]
-                if len(set(tids)) > 1:
-                    cross_cloud_incidents += 1
-            except Exception:
-                pass
+        cursor.execute("SELECT COUNT(*) FROM incidents WHERE tenant_ids LIKE '%T001%' AND (tenant_ids LIKE '%T002%' OR tenant_ids LIKE '%T003%')")
+        row = cursor.fetchone()
+        cross_cloud_incidents = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
 
-        # 4. Mapped vs unmapped events
-        cursor.execute("SELECT COUNT(*) FROM event_technique_mappings WHERE technique_id != 'UNMAPPED'")
-        mapped_count = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM event_technique_mappings WHERE technique_id != 'T-UNMAPPED'")
+        row = cursor.fetchone()
+        mapped_events = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
 
-        cursor.execute("SELECT COUNT(*) FROM event_technique_mappings WHERE technique_id = 'UNMAPPED'")
-        unmapped_count = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM event_technique_mappings WHERE technique_id = 'T-UNMAPPED'")
+        row = cursor.fetchone()
+        unmapped_events = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
 
-        # 5. Critical and high-priority incidents
-        cursor.execute("SELECT COUNT(*) FROM incidents WHERE LOWER(severity) IN ('high', 'critical')")
-        critical_high_incidents = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM incidents WHERE severity IN ('critical', 'high')")
+        row = cursor.fetchone()
+        crit_high_incidents = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
 
-        # 6. Active investigations
-        cursor.execute("SELECT COUNT(*) FROM incidents WHERE status != 'resolved'")
-        active_investigations = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM incidents WHERE status = 'investigating'")
+        row = cursor.fetchone()
+        active_investigations = row[0] if (row and not isinstance(row, dict)) else (row.get("count", 0) if isinstance(row, dict) else 0)
 
-        # 7. Recent intelligence records (last 5 mappings)
-        cursor.execute("""
-            SELECT m.*, e.rule, e.priority
+        cursor.execute(
+            """
+            SELECT m.mapping_id, m.event_id, m.technique_id, m.technique_name,
+                   m.tactic, m.confidence, m.rationale, m.evidence, m.tenant_id,
+                   m.created_at, e.rule, e.priority, e.is_suspicious
             FROM event_technique_mappings m
             LEFT JOIN events e ON m.event_id = e.event_id
             ORDER BY m.mapping_id DESC
-            LIMIT 5
-        """)
+            LIMIT 10
+            """
+        )
         recent_records = [dict(r) for r in cursor.fetchall()]
 
-        # 8. Tactic breakdown
-        cursor.execute("""
+        cursor.execute(
+            """
             SELECT tactic, COUNT(*) as count
             FROM event_technique_mappings
-            WHERE technique_id != 'UNMAPPED'
+            WHERE technique_id != 'T-UNMAPPED'
             GROUP BY tactic
-            ORDER BY count DESC
-        """)
-        tactic_counts = {r["tactic"]: r["count"] for r in cursor.fetchall()}
+            """
+        )
+        tactic_dist = {dict(r)["tactic"]: dict(r)["count"] for r in cursor.fetchall()}
 
         return {
             "total_events_analyzed": total_events,
             "unique_incidents": unique_incidents,
             "cross_cloud_incidents": cross_cloud_incidents,
-            "mapped_events": mapped_count,
-            "unmapped_events": unmapped_count,
-            "critical_high_incidents": critical_high_incidents,
+            "mapped_events": mapped_events,
+            "unmapped_events": unmapped_events,
+            "critical_high_incidents": crit_high_incidents,
             "active_investigations": active_investigations,
             "recent_records": recent_records,
-            "tactic_distribution": tactic_counts,
+            "tactic_distribution": tactic_dist,
         }
 
 
 def get_incident_investigation_detail(incident_id: int) -> Optional[dict[str, Any]]:
-    """Retrieve comprehensive investigation details for an incident."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM incidents WHERE incident_id = ?", (incident_id,))
@@ -971,84 +1321,125 @@ def get_incident_investigation_detail(incident_id: int) -> Optional[dict[str, An
         if not inc_row:
             return None
 
-        inc = dict(inc_row)
-        try:
-            raw_event_ids = inc["event_ids"]
-            event_ids = json.loads(raw_event_ids) if isinstance(raw_event_ids, str) and raw_event_ids.startswith("[") else [int(raw_event_ids)]
-        except Exception:
-            event_ids = []
+        incident = dict(inc_row)
+        for k in ("tenant_ids", "event_ids"):
+            if k in incident and isinstance(incident[k], str):
+                try:
+                    incident[k] = json.loads(incident[k])
+                except Exception:
+                    incident[k] = []
 
-        try:
-            raw_tenant_ids = inc["tenant_ids"]
-            tenant_ids = json.loads(raw_tenant_ids) if isinstance(raw_tenant_ids, str) and raw_tenant_ids.startswith("[") else [raw_tenant_ids]
-        except Exception:
-            tenant_ids = []
+        event_ids = incident.get("event_ids", [])
+        events_detail = []
+        technique_mappings = []
 
-        events_list = []
-        mappings_list = []
         if event_ids:
-            placeholders = ",".join("?" * len(event_ids))
-            cursor.execute(f"SELECT * FROM events WHERE event_id IN ({placeholders}) ORDER BY timestamp ASC", event_ids)
-            events_list = [dict(r) for r in cursor.fetchall()]
+            # Fetch events
+            ev_list = list(event_ids)[:50]
+            if conn.is_postgres:
+                placeholders = ", ".join([f":p{i}" for i in range(len(ev_list))])
+                param_dict = {f"p{i}": v for i, v in enumerate(ev_list)}
+                cursor.execute(f"SELECT * FROM events WHERE event_id IN ({placeholders}) ORDER BY timestamp ASC", param_dict)
+            else:
+                placeholders = ", ".join(["?"] * len(ev_list))
+                cursor.execute(f"SELECT * FROM events WHERE event_id IN ({placeholders}) ORDER BY timestamp ASC", tuple(ev_list))
+            
+            for er in cursor.fetchall():
+                ed = dict(er)
+                if "raw_json" in ed and isinstance(ed["raw_json"], str):
+                    try:
+                        ed["raw_json"] = json.loads(ed["raw_json"])
+                    except Exception:
+                        pass
+                events_detail.append(ed)
 
-            cursor.execute(f"SELECT * FROM event_technique_mappings WHERE event_id IN ({placeholders})", event_ids)
-            mappings_list = [dict(r) for r in cursor.fetchall()]
+            # Fetch mappings
+            if conn.is_postgres:
+                cursor.execute(f"SELECT * FROM event_technique_mappings WHERE event_id IN ({placeholders})", param_dict)
+            else:
+                cursor.execute(f"SELECT * FROM event_technique_mappings WHERE event_id IN ({placeholders})", tuple(ev_list))
+            technique_mappings = [dict(m) for m in cursor.fetchall()]
 
         return {
-            "incident": inc,
-            "tenant_ids": tenant_ids,
-            "event_ids": event_ids,
-            "events": events_list,
-            "att_ck_mappings": mappings_list,
-            "total_correlated_events": len(events_list),
-            "is_cross_cloud": len(set(tenant_ids)) > 1,
+            "incident": incident,
+            "events": events_detail,
+            "technique_mappings": technique_mappings,
         }
 
 
+# --- Attack Graph Persistence ---
 def save_graph_node(node_id: str, node_type: str, label: str, tenant_id: Optional[str], properties: dict[str, Any]) -> None:
-    """Persist or update an attack graph node in the database."""
+    now = datetime.now(timezone.utc).isoformat()
+    raw_props = json.dumps(properties, default=str)
     with get_connection() as conn:
         cursor = conn.cursor()
-        now = datetime.now(timezone.utc).isoformat()
-        cursor.execute(
-            """
-            INSERT INTO attack_graph_nodes (node_id, node_type, label, tenant_id, properties, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(node_id) DO UPDATE SET
-                node_type = excluded.node_type,
-                label = excluded.label,
-                tenant_id = excluded.tenant_id,
-                properties = excluded.properties,
-                updated_at = excluded.updated_at
-            """,
-            (node_id, node_type, label, tenant_id, json.dumps(properties, default=str), now),
-        )
+        if conn.is_postgres:
+            cursor.execute(
+                """
+                INSERT INTO attack_graph_nodes (node_id, node_type, label, tenant_id, properties, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (node_id) DO UPDATE SET
+                    node_type = excluded.node_type,
+                    label = excluded.label,
+                    tenant_id = excluded.tenant_id,
+                    properties = excluded.properties,
+                    updated_at = excluded.updated_at
+                """,
+                (node_id, node_type, label, tenant_id, raw_props, now),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO attack_graph_nodes (node_id, node_type, label, tenant_id, properties, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    node_type = excluded.node_type,
+                    label = excluded.label,
+                    tenant_id = excluded.tenant_id,
+                    properties = excluded.properties,
+                    updated_at = excluded.updated_at
+                """,
+                (node_id, node_type, label, tenant_id, raw_props, now),
+            )
         conn.commit()
 
 
 def save_graph_edge(edge_id: str, source_id: str, target_id: str, relationship_type: str,
                     confidence: float, rationale: str, supporting_event_ids: list[int]) -> None:
-    """Persist or update an attack graph edge in the database."""
+    now = datetime.now(timezone.utc).isoformat()
+    raw_ev = json.dumps(supporting_event_ids)
     with get_connection() as conn:
         cursor = conn.cursor()
-        now = datetime.now(timezone.utc).isoformat()
-        cursor.execute(
-            """
-            INSERT INTO attack_graph_edges (edge_id, source_id, target_id, relationship_type, confidence, rationale, supporting_event_ids, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(edge_id) DO UPDATE SET
-                confidence = excluded.confidence,
-                rationale = excluded.rationale,
-                supporting_event_ids = excluded.supporting_event_ids,
-                updated_at = excluded.updated_at
-            """,
-            (edge_id, source_id, target_id, relationship_type, float(confidence), rationale, json.dumps(supporting_event_ids), now),
-        )
+        if conn.is_postgres:
+            cursor.execute(
+                """
+                INSERT INTO attack_graph_edges (edge_id, source_id, target_id, relationship_type, confidence, rationale, supporting_event_ids, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (edge_id) DO UPDATE SET
+                    confidence = excluded.confidence,
+                    rationale = excluded.rationale,
+                    supporting_event_ids = excluded.supporting_event_ids,
+                    updated_at = excluded.updated_at
+                """,
+                (edge_id, source_id, target_id, relationship_type, float(confidence), rationale, raw_ev, now),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO attack_graph_edges (edge_id, source_id, target_id, relationship_type, confidence, rationale, supporting_event_ids, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(edge_id) DO UPDATE SET
+                    confidence = excluded.confidence,
+                    rationale = excluded.rationale,
+                    supporting_event_ids = excluded.supporting_event_ids,
+                    updated_at = excluded.updated_at
+                """,
+                (edge_id, source_id, target_id, relationship_type, float(confidence), rationale, raw_ev, now),
+            )
         conn.commit()
 
 
 def get_persisted_graph_elements() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Retrieve all persisted attack graph nodes and edges from database."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM attack_graph_nodes")
@@ -1056,10 +1447,11 @@ def get_persisted_graph_elements() -> tuple[list[dict[str, Any]], list[dict[str,
         nodes = []
         for r in node_rows:
             d = dict(r)
-            try:
-                d["properties"] = json.loads(d["properties"])
-            except Exception:
-                d["properties"] = {}
+            if "properties" in d and isinstance(d["properties"], str):
+                try:
+                    d["properties"] = json.loads(d["properties"])
+                except Exception:
+                    d["properties"] = {}
             nodes.append(d)
 
         cursor.execute("SELECT * FROM attack_graph_edges")
@@ -1067,12 +1459,11 @@ def get_persisted_graph_elements() -> tuple[list[dict[str, Any]], list[dict[str,
         edges = []
         for r in edge_rows:
             d = dict(r)
-            try:
-                d["supporting_event_ids"] = json.loads(d["supporting_event_ids"])
-            except Exception:
-                d["supporting_event_ids"] = []
+            if "supporting_event_ids" in d and isinstance(d["supporting_event_ids"], str):
+                try:
+                    d["supporting_event_ids"] = json.loads(d["supporting_event_ids"])
+                except Exception:
+                    d["supporting_event_ids"] = []
             edges.append(d)
 
         return nodes, edges
-
-

@@ -21,13 +21,13 @@ import ThreatIntelligenceView from "./components/ThreatIntelligenceView";
 import AttackGraphView from "./components/AttackGraphView";
 import "./style.css";
 
-const API_BASE = import.meta.env.DEV
-  ? "http://localhost:8000"
-  : "";
+// Use relative path for all same-origin API requests in production and via Vite proxy in development
+const API_BASE = "";
 
-const WS_BASE = import.meta.env.DEV
-  ? "ws://localhost:8000/ws/simulation"
-  : `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws/simulation`;
+const WS_BASE =
+  typeof window !== "undefined"
+    ? `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws/simulation`
+    : "";
   
 const TENANT_COLORS: Record<string, string> = {
   T001: "var(--color-gold)",
