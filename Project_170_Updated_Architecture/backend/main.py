@@ -65,14 +65,9 @@ app = FastAPI(
 )
 
 # Enable CORS for React frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
+allow_origins=[
+    "https://shen-backend-chlr.onrender.com"
+]
 enforcement_mgr = EnforcementManager(simulate_kubectl=True)
 
 
